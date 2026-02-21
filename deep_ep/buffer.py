@@ -63,7 +63,14 @@ class Buffer:
                 Note: Releasing resources in the destructor may cause Python's exception handling process to hang.
             comm: the `mpi4py.MPI.Comm` communicator to use in case the group parameter is absent.
         """
-        check_nvlink_connections(group)
+        # Initialize attributes first for proper cleanup on exceptions
+        self.runtime = None
+        self.destroyed = False
+        
+        try:
+            check_nvlink_connections(group)
+        except Exception as e:
+            raise RuntimeError(f"NVLink connection check failed: {e}") from e
 
         # Initialize the CPP runtime
         if group is not None:
@@ -84,21 +91,35 @@ class Buffer:
                 return comm.allgather(obj)
         else:
             raise ValueError("Either 'group' or 'comm' must be provided.")
+            
         self.num_nvl_bytes = num_nvl_bytes
         self.num_rdma_bytes = num_rdma_bytes
         self.low_latency_mode = low_latency_mode
         self.explicitly_destroy = explicitly_destroy
         self.enable_shrink = enable_shrink
-        self.runtime = deep_ep_cpp.Buffer(self.rank, self.group_size, num_nvl_bytes, num_rdma_bytes, low_latency_mode, explicitly_destroy,
-                                          enable_shrink, use_fabric)
+        
+        # Create C++ runtime with proper exception handling
+        try:
+            self.runtime = deep_ep_cpp.Buffer(self.rank, self.group_size, num_nvl_bytes, num_rdma_bytes, 
+                                              low_latency_mode, explicitly_destroy, enable_shrink, use_fabric)
+        except Exception as e:
+            raise RuntimeError(f"Failed to create DeepEP buffer: {e}") from e
 
-        # Synchronize device IDs
-        local_device_id = self.runtime.get_local_device_id()
-        device_ids = all_gather_object(local_device_id)
+        # Synchronize device IDs with exception handling
+        try:
+            local_device_id = self.runtime.get_local_device_id()
+            device_ids = all_gather_object(local_device_id)
+        except Exception as e:
+            self._cleanup_on_failure()
+            raise RuntimeError(f"Failed to synchronize device IDs: {e}") from e
 
-        # Synchronize IPC handles
-        local_ipc_handle = self.runtime.get_local_ipc_handle()
-        ipc_handles = all_gather_object(local_ipc_handle)
+        # Synchronize IPC handles with exception handling
+        try:
+            local_ipc_handle = self.runtime.get_local_ipc_handle()
+            ipc_handles = all_gather_object(local_ipc_handle)
+        except Exception as e:
+            self._cleanup_on_failure()
+            raise RuntimeError(f"Failed to synchronize IPC handles: {e}") from e
 
         # Synchronize NVSHMEM unique IDs
         root_unique_id = None
@@ -131,20 +152,52 @@ class Buffer:
             nvshmem_unique_ids = all_gather_object(root_unique_id)
             root_unique_id = nvshmem_unique_ids[0 if low_latency_mode else self.runtime.get_root_rdma_rank(True)]
 
-        # Make CPP runtime available
-        self.runtime.sync(device_ids, ipc_handles, root_unique_id)
-        assert self.runtime.is_available()
+        # Make CPP runtime available with exception handling
+        try:
+            self.runtime.sync(device_ids, ipc_handles, root_unique_id)
+            if not self.runtime.is_available():
+                raise RuntimeError("DeepEP runtime synchronization failed - runtime not available")
+        except Exception as e:
+            self._cleanup_on_failure()
+            raise RuntimeError(f"Failed to sync DeepEP runtime: {e}") from e
+
+    def __del__(self):
+        """Cleanup destructor for proper resource management."""
+        if hasattr(self, 'runtime') and self.runtime is not None and not self.destroyed:
+            try:
+                if not self.explicitly_destroy:
+                    self.runtime.destroy()
+            except Exception:
+                pass  # Avoid exceptions in destructor
+                
+    def _cleanup_on_failure(self):
+        """Internal cleanup method for initialization failures."""
+        if hasattr(self, 'runtime') and self.runtime is not None:
+            try:
+                self.runtime.destroy()
+            except Exception:
+                pass  # Ignore cleanup errors
+            finally:
+                self.runtime = None
+                self.destroyed = True
 
     def destroy(self):
         """
         Destroy the cpp runtime and release resources.
-
         """
-
+        if self.destroyed:
+            return  # Already destroyed
+            
         assert self.explicitly_destroy, '`explicitly_destroy` flag must be set'
 
-        self.runtime.destroy()
-        self.runtime = None
+        try:
+            if self.runtime is not None:
+                self.runtime.destroy()
+        except Exception as e:
+            raise RuntimeError(f"Failed to destroy DeepEP runtime: {e}") from e
+        finally:
+            self.runtime = None
+            self.destroyed = True
 
     @staticmethod
     def is_sm90_compiled():
@@ -313,6 +366,35 @@ class Buffer:
             is_token_in_rank: `[num_tokens, num_ranks]` with `torch.bool`, whether a token be sent to a rank.
             event: the event after executing the kernel (valid only if `async_finish` is set).
         """
+        # Input validation for security
+        if not isinstance(topk_idx, torch.Tensor):
+            raise TypeError(f"topk_idx must be a torch.Tensor, got {type(topk_idx)}")
+        
+        if not isinstance(num_experts, int) or num_experts <= 0:
+            raise ValueError(f"num_experts must be a positive integer, got {num_experts}")
+        
+        if topk_idx.dim() != 2:
+            raise ValueError(f"topk_idx must be 2-dimensional, got {topk_idx.dim()} dimensions")
+        
+        # Validate topk_idx data type
+        expected_dtype = getattr(torch, 'int64')  # deep_ep.topk_idx_t is typically int64
+        if topk_idx.dtype != expected_dtype:
+            raise TypeError(f"topk_idx must have dtype {expected_dtype}, got {topk_idx.dtype}")
+        
+        # Validate tensor bounds - critical security check
+        valid_mask = (topk_idx >= -1) & (topk_idx < num_experts)
+        if not valid_mask.all():
+            invalid_indices = topk_idx[~valid_mask]
+            raise ValueError(f"topk_idx contains out-of-bounds expert indices. "
+                           f"Valid range: [-1, {num_experts-1}], "
+                           f"found invalid values: {invalid_indices.unique().tolist()}")
+        
+        # Validate tensor size for memory safety
+        max_tokens = 1000000  # Reasonable upper bound to prevent resource exhaustion
+        if topk_idx.numel() > max_tokens:
+            raise ValueError(f"topk_idx is too large ({topk_idx.numel()} elements), "
+                           f"maximum allowed: {max_tokens}")
+        
         num_tokens_per_rank, num_tokens_per_rdma_rank, num_tokens_per_expert, is_token_in_rank, event = \
             self.runtime.get_dispatch_layout(topk_idx, num_experts, getattr(previous_event, 'event', None),
                                              async_finish, allocate_on_comm_stream)

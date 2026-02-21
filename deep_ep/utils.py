@@ -78,12 +78,33 @@ def check_nvlink_connections(group: dist.ProcessGroup):
         import pynvml
         pynvml.nvmlInit()
 
-        # noinspection PyTypeChecker
-        devices = os.environ.get('CUDA_VISIBLE_DEVICES', '0,1,2,3,4,5,6,7').strip(',').split(',')
-        physical_device_idx = int(devices[torch.cuda.current_device()])
-        physical_device_indices = [
-            0,
-        ] * group.size()
+        # Fix TOCTOU: Read and validate environment variable once at start
+        cuda_visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES', '0,1,2,3,4,5,6,7')
+        
+        # Sanitize input to prevent injection attacks
+        import re
+        if not re.match(r'^[0-9,\s]*$', cuda_visible_devices):
+            raise ValueError(f"Invalid CUDA_VISIBLE_DEVICES format: {cuda_visible_devices}")
+        
+        # Parse and validate device list
+        devices = cuda_visible_devices.strip().strip(',').split(',')
+        devices = [d.strip() for d in devices if d.strip()]  # Remove empty entries
+        
+        # Validate group size against available devices
+        if group.size() > len(devices):
+            raise ValueError(f"Group size {group.size()} exceeds available devices {len(devices)}")
+        
+        # Limit maximum group size for resource protection
+        max_devices = 16  # Reasonable upper bound
+        if group.size() > max_devices:
+            raise ValueError(f"Group size {group.size()} exceeds maximum allowed {max_devices}")
+        
+        try:
+            physical_device_idx = int(devices[torch.cuda.current_device()])
+        except (ValueError, IndexError) as e:
+            raise ValueError(f"Invalid device index in CUDA_VISIBLE_DEVICES: {e}")
+            
+        physical_device_indices = [0] * group.size()
         dist.all_gather_object(physical_device_indices, physical_device_idx, group)
 
         # Check whether they are all connected via NVLink

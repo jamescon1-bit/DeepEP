@@ -56,20 +56,63 @@ struct Config {
         constexpr int kNumMaxScales = 128;
         EP_HOST_ASSERT(num_ranks < NUM_MAX_NVL_PEERS or num_ranks % NUM_MAX_NVL_PEERS == 0);
         EP_HOST_ASSERT(num_ranks <= NUM_MAX_NVL_PEERS or num_sms % 2 == 0);
+        
+        // Input validation for overflow protection
+        EP_HOST_ASSERT(hidden_bytes > 0 && hidden_bytes <= (SIZE_MAX / 1024));  // Reasonable upper bound
+        EP_HOST_ASSERT(num_ranks > 0 && num_ranks <= 65536);  // Reasonable upper bound for ranks
+        EP_HOST_ASSERT(num_sms > 0 && num_sms <= 512);  // Reasonable upper bound for SMs
+        
         const auto num_rdma_ranks = std::max(num_ranks / NUM_MAX_NVL_PEERS, 1);
         const auto num_nvl_ranks = std::min(num_ranks, NUM_MAX_NVL_PEERS);
         const int num_channels = num_sms / 2;
+        
+        // Check intermediate values for overflow potential
+        EP_HOST_ASSERT(num_rdma_ranks <= 8192 && num_nvl_ranks <= NUM_MAX_NVL_PEERS);
+        EP_HOST_ASSERT(num_max_nvl_chunked_recv_tokens <= 100000);  // Reasonable token limit
 
         size_t num_bytes = 0;
-        num_bytes += num_channels * num_nvl_ranks * (2 * num_rdma_ranks + 3) * sizeof(int);
-        num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * hidden_bytes;
+        const size_t max_increment = SIZE_MAX / 8;  // Safety margin for additions
+        
+        // Calculate each component with overflow checks
+        size_t component1 = static_cast<size_t>(num_channels) * num_nvl_ranks * (2 * num_rdma_ranks + 3) * sizeof(int);
+        EP_HOST_ASSERT(component1 <= max_increment);
+        num_bytes += component1;
+        
+        size_t component2 = static_cast<size_t>(num_channels) * num_nvl_ranks * num_max_nvl_chunked_recv_tokens;
+        EP_HOST_ASSERT(component2 <= max_increment / std::max(hidden_bytes, size_t(1)));
+        component2 *= hidden_bytes;
+        EP_HOST_ASSERT(SIZE_MAX - num_bytes >= component2);  // Check addition won't overflow
+        num_bytes += component2;
+        
 #ifndef DISABLE_NVSHMEM
-        num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * internode::get_source_meta_bytes();
+        size_t meta_bytes = internode::get_source_meta_bytes();
+        size_t component3 = static_cast<size_t>(num_channels) * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * meta_bytes;
+        EP_HOST_ASSERT(component3 <= max_increment);
+        EP_HOST_ASSERT(SIZE_MAX - num_bytes >= component3);
+        num_bytes += component3;
 #endif
-        num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * kNumMaxTopK * sizeof(topk_idx_t);
-        num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * kNumMaxTopK * sizeof(float);
-        num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * kNumMaxScales * sizeof(float);
+        
+        size_t component4 = static_cast<size_t>(num_channels) * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * kNumMaxTopK * sizeof(topk_idx_t);
+        EP_HOST_ASSERT(component4 <= max_increment);
+        EP_HOST_ASSERT(SIZE_MAX - num_bytes >= component4);
+        num_bytes += component4;
+        
+        size_t component5 = static_cast<size_t>(num_channels) * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * kNumMaxTopK * sizeof(float);
+        EP_HOST_ASSERT(component5 <= max_increment);
+        EP_HOST_ASSERT(SIZE_MAX - num_bytes >= component5);
+        num_bytes += component5;
+        
+        size_t component6 = static_cast<size_t>(num_channels) * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * kNumMaxScales * sizeof(float);
+        EP_HOST_ASSERT(component6 <= max_increment);
+        EP_HOST_ASSERT(SIZE_MAX - num_bytes >= component6);
+        num_bytes += component6;
+        
+        // Final alignment with overflow check
+        EP_HOST_ASSERT(num_bytes <= SIZE_MAX - 127);  // Ensure alignment won't overflow
         num_bytes = ((num_bytes + 127) / 128) * 128;
+        
+        // Sanity check final result
+        EP_HOST_ASSERT(num_bytes > 0 && num_bytes <= (SIZE_MAX / 2));  // Must be reasonable size
         return num_bytes;
     }
 

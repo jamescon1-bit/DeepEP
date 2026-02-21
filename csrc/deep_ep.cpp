@@ -216,11 +216,20 @@ Buffer::Buffer(int rank,
     }
 }
 
-Buffer::~Buffer() noexcept(false) {
-    if (not explicitly_destroy) {
-        destroy();
-    } else if (not destroyed) {
-        printf("WARNING: destroy() was not called before DeepEP buffer destruction, which can leak resources.\n");
+Buffer::~Buffer() noexcept {
+    try {
+        if (not explicitly_destroy && not destroyed) {
+            destroy();
+        } else if (not destroyed) {
+            printf("WARNING: destroy() was not called before DeepEP buffer destruction, which can leak resources.\n");
+            fflush(stdout);
+        }
+    } catch (const std::exception& e) {
+        // Log but don't throw from destructor to avoid undefined behavior
+        printf("ERROR in DeepEP buffer destructor: %s\n", e.what());
+        fflush(stdout);
+    } catch (...) {
+        printf("UNKNOWN ERROR in DeepEP buffer destructor\n");
         fflush(stdout);
     }
 }
@@ -277,10 +286,19 @@ torch::Stream Buffer::get_comm_stream() const {
 }
 
 void Buffer::destroy() {
-    EP_HOST_ASSERT(not destroyed);
-
-    // Synchronize
-    CUDA_CHECK(cudaDeviceSynchronize());
+    // Protect against double-destroy
+    if (destroyed) {
+        printf("WARNING: DeepEP buffer destroy() called multiple times - ignoring\n");
+        fflush(stdout);
+        return;
+    }
+    
+    // Set destroyed flag early to prevent race conditions in multi-threaded cleanup
+    destroyed = true;
+    
+    try {
+        // Synchronize with any running GPU kernels
+        CUDA_CHECK(cudaDeviceSynchronize());
 
     if (num_nvl_bytes > 0) {
         // Barrier
@@ -319,8 +337,19 @@ void Buffer::destroy() {
     // Free chunked mode staffs
     CUDA_CHECK(cudaFreeHost(const_cast<int*>(moe_recv_expert_counter)));
 
-    destroyed = true;
     available = false;
+    } catch (const std::exception& e) {
+        printf("ERROR in DeepEP buffer destroy(): %s\n", e.what());
+        fflush(stdout);
+        // Keep destroyed flag set to prevent retry
+        available = false;
+        throw; // Re-throw for proper error handling
+    } catch (...) {
+        printf("UNKNOWN ERROR in DeepEP buffer destroy()\n");
+        fflush(stdout);
+        available = false;
+        throw;
+    }
 }
 
 void Buffer::sync(const std::vector<int>& device_ids,

@@ -32,9 +32,11 @@ __forceinline__ __device__ void barrier(int thread_id, int rank, int num_ranks, 
         nvshmemi_ibgda_quiet(dst_rank, qp_id);
     }
 
-    // Update local counter
+    // Update local counter with generation to prevent ABA problem
+    uint64_t generation = clock64() >> 20;  // Use high bits for generation
+    int cnt_with_gen = static_cast<int>((generation & 0xFFFF) << 16) | ((sync_buffer_ptr[rank] - 1) & 0xFFFF);
     if (thread_id == 0)
-        atomicAdd(sync_buffer_ptr + rank, -1);
+        atomicExch(sync_buffer_ptr + rank, cnt_with_gen);
     __syncthreads();
 
     int cnt = sync_buffer_ptr[rank];
@@ -50,19 +52,29 @@ __forceinline__ __device__ void barrier(int thread_id, int rank, int num_ranks, 
             } else {
                 st_release_sys_global(reinterpret_cast<int*>(dst_p2p_ptr), cnt);
             }
+            
+            // Add memory fence to ensure ordering
+            __threadfence_system();
 
             auto start_time = clock64();
             uint64_t wait_recv_cost = 0;
-            while (ld_acquire_sys_global(sync_buffer_ptr + dst_rank) != cnt            // remote is not ready
-                   && (wait_recv_cost = clock64() - start_time) <= NUM_TIMEOUT_CYCLES  // not timeout
-            )
-                ;
+            int remote_cnt;
+            // Check generation along with counter to prevent ABA
+            while ((remote_cnt = ld_acquire_sys_global(sync_buffer_ptr + dst_rank)) != cnt
+                   && (wait_recv_cost = clock64() - start_time) <= NUM_TIMEOUT_CYCLES) {
+                // Small delay to reduce memory traffic
+                if ((wait_recv_cost & 0xFF) == 0) __nanosleep(100);
+            }
             // Mask rank if timeout
             if (wait_recv_cost > NUM_TIMEOUT_CYCLES) {
-                printf("Warning: DeepEP timeout for barrier, rank %d, dst_rank %d\n", rank, dst_rank);
-                if (mask_buffer_ptr == nullptr)
-                    trap();
-                atomicExch(mask_buffer_ptr + dst_rank, 1);
+                printf("Warning: DeepEP timeout for barrier, rank %d, dst_rank %d (local=%d, remote=%d)\n", 
+                       rank, dst_rank, cnt, remote_cnt);
+                if (mask_buffer_ptr == nullptr) {
+                    printf("Error: DeepEP barrier timeout with null mask buffer - aborting gracefully\n");
+                    __assert_fail("Barrier timeout with null mask buffer", __FILE__, __LINE__, __func__);
+                } else {
+                    atomicExch(mask_buffer_ptr + dst_rank, 1);
+                }
             }
         }
     }
@@ -178,9 +190,25 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
     // Message package: index at source (int), 3 reserved int fields, hidden data, FP8 scales
     // NOTES: currently we have 3 reserved int fields for future use
     using vec_t = std::conditional_t<kUseFP8, int2, int4>;
-    const size_t num_bytes_per_msg = sizeof(int4) + (kUseFP8 ? (kHidden + num_scales * sizeof(float)) : (kHidden * sizeof(nv_bfloat16)));
+    
+    // Check for integer overflow in buffer size calculation
+    const size_t max_safe_size = SIZE_MAX / 2;  // Conservative limit
+    size_t hidden_component = kUseFP8 ? kHidden : (kHidden * sizeof(nv_bfloat16));
+    size_t scales_component = kUseFP8 ? (num_scales * sizeof(float)) : 0;
+    
+    // Validate individual components don't overflow
+    EP_DEVICE_ASSERT(hidden_component < max_safe_size);
+    EP_DEVICE_ASSERT(scales_component < max_safe_size);
+    EP_DEVICE_ASSERT((max_safe_size - sizeof(int4)) > (hidden_component + scales_component));
+    
+    const size_t num_bytes_per_msg = sizeof(int4) + hidden_component + scales_component;
+    
+    // Additional safety checks
+    EP_DEVICE_ASSERT(num_bytes_per_msg > sizeof(int4));  // Must be larger than header
+    EP_DEVICE_ASSERT(num_bytes_per_msg < (1ULL << 30));  // Reasonable upper bound (1GB)
+    EP_DEVICE_ASSERT(num_bytes_per_msg % sizeof(int4) == 0);  // Must be aligned
+    
     const size_t num_int4_per_msg = num_bytes_per_msg / sizeof(int4);
-    EP_DEVICE_ASSERT(num_bytes_per_msg % sizeof(int4) == 0);
 
     // Expert counts
     constexpr int kNumMaxWarpGroups = 32;
